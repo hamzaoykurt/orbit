@@ -1,5 +1,5 @@
 import { ATTEMPT_WINDOW, attemptKey, countAttempt, credentialVersion, credentialsMatch, hash, readBounded, seconds } from '../auth/gate';
-import { ACCESS_DOMAIN, ACCESS_SECONDS, CODE_DOMAIN, CODE_SECONDS, REFRESH_DOMAIN, REFRESH_SECONDS, SCOPES, publicOrigin, resourceMetadataUrl, resourceUrl } from './config';
+import { ACCESS_DOMAIN, ACCESS_SECONDS, CODE_DOMAIN, FAMILY_DOMAIN, CODE_SECONDS, REFRESH_DOMAIN, REFRESH_SECONDS, SCOPES, publicOrigin, resourceMetadataUrl, resourceUrl } from './config';
 import { sign, verify } from './sign';
 import { authorizePage, errorPage } from './authorize-page';
 
@@ -149,15 +149,23 @@ export async function authorize(request: Request, env: Cloudflare.Env) {
 
 // ---------------------------------------------------------------- tokens
 
+// Tokens are "<family>.<secret>". A family is one authorization (code exchange) and every pair
+// rotated from it; its row must exist for any of its tokens to work, so deleting it revokes them all.
+const FAMILY_TOKEN = /^([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/;
 const refreshHash = (clientHash: string, token: string) => hash(`${REFRESH_DOMAIN}${clientHash}:${token}`);
+const familyHash = (family: string) => hash(`${FAMILY_DOMAIN}${family}`);
 
-async function issueTokens(env: Cloudflare.Env, clientHash: string, scope: string) {
+async function issueTokens(env: Cloudflare.Env, clientHash: string, scope: string, family = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url')) {
   const now = seconds();
   const version = await credentialVersion(env);
-  const access = randomToken();
-  const refresh = randomToken();
+  const access = `${family}.${randomToken()}`;
+  const refresh = `${family}.${randomToken()}`;
   await env.DB.batch([
     env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE expires_at <= ? OR credential_version != ?').bind(now, version),
+    // The family lives as long as its newest refresh token.
+    env.DB.prepare(`INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at) VALUES (?, ?, 1, ?, ?, ?)
+      ON CONFLICT(token_hash) DO UPDATE SET refreshed_at = excluded.refreshed_at, expires_at = excluded.expires_at`)
+      .bind(await familyHash(family), version, now, now, now + REFRESH_SECONDS),
     env.DB.prepare('INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at) VALUES (?, ?, 0, ?, ?, ?)')
       .bind(await hash(ACCESS_DOMAIN + access), version, now, now, now + ACCESS_SECONDS),
     // The refresh hash includes the client: a refresh token only works with the client_id it was issued to.
@@ -205,15 +213,24 @@ export async function token(request: Request, env: Cloudflare.Env) {
 
   if (grant === 'refresh_token') {
     const refresh = form.get('refresh_token') ?? '';
-    if (!TOKEN_PATTERN.test(refresh)) return oauthError('invalid_grant', 'Yenileme jetonu geçersiz.');
+    const family = FAMILY_TOKEN.exec(refresh)?.[1];
+    if (!family) return oauthError('invalid_grant', 'Yenileme jetonu geçersiz.');
     const scope = form.get('scope');
     if (scope !== null && !scope.split(' ').filter(Boolean).every(s => (SCOPES as readonly string[]).includes(s))) return oauthError('invalid_scope', 'Desteklenmeyen kapsam.');
     // Rotation: the old refresh token is deleted in the same statement that proves it was valid,
     // so two parallel refreshes with one token cannot both succeed.
     const used = await env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ? RETURNING token_hash')
       .bind(await refreshHash(clientHash, refresh), await credentialVersion(env), now).first();
-    if (!used) return oauthError('invalid_grant', 'Yenileme jetonu geçersiz ya da süresi dolmuş.');
-    return issueTokens(env, clientHash, scope?.trim() || SCOPES.join(' '));
+    if (!used) {
+      // A rotated-away (or stolen and replayed) refresh token: end the whole family, access tokens included.
+      await env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ?').bind(await familyHash(family)).run();
+      return oauthError('invalid_grant', 'Yenileme jetonu geçersiz ya da süresi dolmuş.');
+    }
+    // A family revoked in the meantime does not come back through a refresh token that was still stored.
+    const live = await env.DB.prepare('SELECT 1 AS ok FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?')
+      .bind(await familyHash(family), await credentialVersion(env), now).first();
+    if (!live) return oauthError('invalid_grant', 'Bu bağlantı iptal edilmiş; yeniden bağlan.');
+    return issueTokens(env, clientHash, scope?.trim() || SCOPES.join(' '), family);
   }
 
   return oauthError('unsupported_grant_type', 'Desteklenmeyen grant_type.');
@@ -222,8 +239,10 @@ export async function token(request: Request, env: Cloudflare.Env) {
 /** true when the request carries a live MCP access token. */
 export async function accessGranted(request: Request, env: Cloudflare.Env) {
   const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(request.headers.get('authorization') ?? '');
-  if (!match || !TOKEN_PATTERN.test(match[1])) return false;
-  const row = await env.DB.prepare('SELECT 1 AS ok FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?')
-    .bind(await hash(ACCESS_DOMAIN + match[1]), await credentialVersion(env), seconds()).first();
-  return Boolean(row);
+  const family = match ? FAMILY_TOKEN.exec(match[1])?.[1] : undefined;
+  if (!match || !family) return false;
+  // Both the token and its family must be live (a revoked family ends its access tokens at once).
+  const row = await env.DB.prepare('SELECT COUNT(*) AS live FROM orbit_auth_sessions WHERE token_hash IN (?, ?) AND credential_version = ? AND expires_at > ?')
+    .bind(await hash(ACCESS_DOMAIN + match[1]), await familyHash(family), await credentialVersion(env), seconds()).first<{ live: number }>();
+  return row?.live === 2;
 }

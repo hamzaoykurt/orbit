@@ -78,11 +78,30 @@ const cardPlayed = (day: Json, id: string) => ['full', 'mini'].includes(cardStat
 const prayersDone = (day: Json) => strings(day.prayers).filter(slot => (PRAYER_SLOTS as readonly string[]).includes(slot));
 const tickedOn = (state: Json, key: string) => new Set(strings(record(record(state.foundations).days)[key]));
 
-/** Today's state of an automatic habit, as far as the route day shows it (null = Gün computes it from logs). */
-function autoHabitDone(day: Json, ticked: Set<string>, habit: Habit): boolean | null {
+/** "HH:MM" -> minutes, or null (native parseHm). */
+function parseHm(value: unknown) {
+  const match = typeof value === 'string' ? /^(\d{1,2}):(\d{2})$/.exec(value.trim()) : null;
+  if (!match || Number(match[1]) > 23 || Number(match[2]) > 59) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+/**
+ * Native daySatisfies(sleep): the night after route day [key] was in time if bed (from the next
+ * morning's sleep log, else the "going to bed" mark) is at 00:00 at the latest. null = not known yet.
+ */
+function sleptInTime(state: Json, key: string): boolean | null {
+  const log = record(record(record(state.dayRoute).sleep)[shiftDay(key, 1)]);
+  const bed = parseHm(log.bed) ?? parseHm(dayOf(state, key).bedAt);
+  if (bed === null) return null;
+  return (bed < 18 * 60 ? bed + 1440 : bed) <= 24 * 60;
+}
+
+/** Today's state of an automatic habit, as Gün Rotası computes it (null = not known yet). */
+function autoHabitDone(state: Json, key: string, day: Json, ticked: Set<string>, habit: Habit): boolean | null {
   switch (habit.auto) {
     case 'namaz': return prayersDone(day).length === PRAYER_SLOTS.length;
-    case 'sleep': case 'english': return null;
+    case 'sleep': return sleptInTime(state, key);
+    // A game before the English card breaks it for the day (native daySatisfies(english)).
+    case 'english': return cardPlayed(day, 'english') && day.funBroke !== true;
     case 'odak': return cardPlayed(day, 'odak') || cardPlayed(day, 'project') || ticked.has(habit.id);
     default: return cardPlayed(day, habit.auto!) || ticked.has(habit.id);
   }
@@ -121,8 +140,8 @@ export const orbitTools: ToolDef[] = [
       for (const habit of MANUAL_HABITS) lines.push(`- ${ticked.has(habit.id) ? '[x]' : '[ ]'} ${habit.title} · ${habit.id}`);
       lines.push('Temeller, Gün kartlarından otomatik:');
       for (const habit of HABITS.filter(entry => entry.auto)) {
-        const done = autoHabitDone(day, ticked, habit);
-        lines.push(`- ${done === null ? '[?]' : done ? '[x]' : '[ ]'} ${habit.title}${done === null ? ' (Gün Rotası kayıtlarından hesaplanır)' : ''}`);
+        const done = autoHabitDone(state, key, day, ticked, habit);
+        lines.push(`- ${done === null ? '[?]' : done ? '[x]' : '[ ]'} ${habit.title}${done === null ? ' (bu gecenin yatış saati henüz yok)' : ''}`);
       }
       const open = personalItems(state, 'todo').filter(item => !item.done);
       lines.push('', `Açık yapılacaklar (${open.length}):`, ...(open.length ? open.slice(0, 20).map(itemLine) : ['- yok']));

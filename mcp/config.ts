@@ -22,3 +22,4 @@ export const CODE_SECONDS = 5 * 60;
 export const ACCESS_DOMAIN = 'mcp-access:';
 export const REFRESH_DOMAIN = 'mcp-refresh:';
 export const CODE_DOMAIN = 'mcp-code:';
+export const FAMILY_DOMAIN = 'mcp-family:';

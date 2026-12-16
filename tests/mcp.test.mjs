@@ -90,6 +90,12 @@ test('metadata: protected resource and authorization server documents use the fi
     assert.equal(body.resource, `${origin}/mcp`);
     assert.deepEqual(body.authorization_servers, [origin]);
   }
+  const cors = await request('/.well-known/oauth-authorization-server', { headers: { origin: 'http://localhost:6274' } });
+  assert.equal(cors.headers.get('access-control-allow-origin'), '*');
+  const preflight = await request('/.well-known/oauth-protected-resource', { method: 'OPTIONS', headers: { origin: 'http://localhost:6274', 'access-control-request-method': 'GET' } });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET');
+  assert.equal((await request('/oauth/token', { method: 'OPTIONS' })).headers.get('access-control-allow-origin'), null, 'only the metadata is CORS-open');
   // A forged Host does not move the issuer.
   const forged = await mf.dispatchFetch('https://evil.example/.well-known/oauth-authorization-server');
   const as = await forged.json();
@@ -215,8 +221,9 @@ test('token: code + PKCE gives a 1 h access and 90 d refresh token, stored only 
   const tokens = await connect();
   assert.equal(tokens.token_type, 'Bearer');
   assert.equal(tokens.expires_in, 3600);
-  assert.match(tokens.access_token, /^[A-Za-z0-9_-]{43}$/);
-  assert.match(tokens.refresh_token, /^[A-Za-z0-9_-]{43}$/);
+  assert.match(tokens.access_token, /^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}$/);
+  assert.match(tokens.refresh_token, /^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}$/);
+  assert.equal(tokens.access_token.split('.')[0], tokens.refresh_token.split('.')[0], 'one family');
   const access = await database.prepare('SELECT * FROM orbit_auth_sessions WHERE token_hash = ?').bind(sha(`mcp-access:${tokens.access_token}`)).first();
   assert.equal(access.expires_at - access.created_at, 3600);
   const refresh = await database.prepare('SELECT * FROM orbit_auth_sessions WHERE token_hash = ?').bind(sha(`mcp-refresh:${sha(tokens.clientId)}:${tokens.refresh_token}`)).first();
@@ -246,21 +253,42 @@ test('token: wrong PKCE, wrong redirect, other client and a reused code all fail
   assert.equal((await json.json()).error, 'invalid_request');
 });
 
-test('refresh: rotation issues a new pair, the old refresh token dies, and it only works for its own client', async () => {
+const refreshWith = (clientId, token) => form('/oauth/token', { grant_type: 'refresh_token', client_id: clientId, refresh_token: token });
+
+test('refresh: rotation issues a new pair in the same family and keeps working', async () => {
   const first = await connect();
-  const { body: other } = await registerClient();
-  const refresh = (clientId, token) => form('/oauth/token', { grant_type: 'refresh_token', client_id: clientId, refresh_token: token });
-  assert.equal((await (await refresh(other.client_id, first.refresh_token)).json()).error, 'invalid_grant', 'other client');
-  const rotated = await refresh(first.clientId, first.refresh_token);
+  const rotated = await refreshWith(first.clientId, first.refresh_token);
   assert.equal(rotated.status, 200);
   const second = await rotated.json();
   assert.notEqual(second.refresh_token, first.refresh_token);
   assert.notEqual(second.access_token, first.access_token);
-  const replay = await refresh(first.clientId, first.refresh_token);
+  assert.equal((await rpc(first.access_token, 'ping')).status, 200, 'older access token lives until it expires');
+  assert.equal((await rpc(second.access_token, 'ping')).status, 200);
+  const third = await refreshWith(first.clientId, second.refresh_token);
+  assert.equal(third.status, 200);
+  assert.equal((await rpc((await third.json()).access_token, 'ping')).status, 200);
+});
+
+test('refresh reuse: replaying a rotated refresh token revokes the whole family (access + refresh)', async () => {
+  const first = await connect();
+  const second = await (await refreshWith(first.clientId, first.refresh_token)).json();
+  const replay = await refreshWith(first.clientId, first.refresh_token);
   assert.equal(replay.status, 400);
   assert.equal((await replay.json()).error, 'invalid_grant');
-  assert.equal((await rpc(second.access_token, 'ping')).status, 200);
-  assert.equal((await refresh(first.clientId, second.refresh_token)).status, 200);
+  for (const access of [first.access_token, second.access_token]) assert.equal((await rpc(access, 'ping')).status, 401, 'family access revoked');
+  assert.equal((await (await refreshWith(first.clientId, second.refresh_token)).json()).error, 'invalid_grant', 'family refresh revoked');
+  // Another authorization of the same client is a separate family and keeps working.
+  const other = await connect();
+  assert.equal((await rpc(other.access_token, 'ping')).status, 200);
+});
+
+test('refresh: a token used with another client fails (and, as a suspected leak, ends its family)', async () => {
+  const tokens = await connect();
+  const { body: other } = await registerClient();
+  assert.equal((await (await refreshWith(other.client_id, tokens.refresh_token)).json()).error, 'invalid_grant');
+  assert.equal((await rpc(tokens.access_token, 'ping')).status, 401);
+  assert.equal((await (await refreshWith(tokens.clientId, tokens.refresh_token)).json()).error, 'invalid_grant');
+  assert.equal((await (await refreshWith(tokens.clientId, 'A'.repeat(43))).json()).error, 'invalid_grant');
 });
 
 test('a password change (new credential version) invalidates access and refresh tokens', async () => {
@@ -314,7 +342,7 @@ test('/mcp: initialize negotiates the version, notifications are 202, tools/list
   assert.equal(await note.text(), '');
   assert.deepEqual((await (await rpc(token, 'ping')).json()).result, {});
   const list = await (await rpc(token, 'tools/list')).json();
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla']);
   for (const tool of list.result.tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description.length > 20); }
   assert.equal((await (await rpc(token, 'resources/list')).json()).error.code, -32601);
   assert.equal((await (await rpc(token, 'tools/call', { name: 'nope', arguments: {} })).json()).error.code, -32602);
@@ -431,7 +459,7 @@ test('tools: orbit_bugun summarises the route day, sleep, habits, open todos and
   const { routeDayKey } = await import(loadModuleUrl(new URL('../mcp/tools/catalog.ts', import.meta.url)));
   const today = routeDayKey(new Date());
   await seedState({
-    dayRoute: { v: 1, days: { [today]: { cards: { english: 'full', sport: 'skip', book: 'mini' }, prayers: ['Sabah', 'Öğle'], life: 'Misafir geldi' } }, sleep: { [today]: { bed: '23:40', wake: '06:50', q: 4 } } },
+    dayRoute: { v: 1, days: { [today]: { cards: { english: 'full', sport: 'skip', book: 'mini' }, prayers: ['Sabah', 'Öğle'], life: 'Misafir geldi', bedAt: '00:30' } }, sleep: { [today]: { bed: '23:40', wake: '06:50', q: 4 } } },
     foundations: { v: 1, days: { [today]: ['dil'] } },
     customPersonal: { todo: ['Claude işi'] }, completed: { 'personal-todo-0': true },
     notes: Array.from({ length: 12 }, (_, i) => ({ id: `n${i}`, title: `Not ${i}`, body: '', date: 'Bugün', kind: 'quick' })),
@@ -446,6 +474,15 @@ test('tools: orbit_bugun summarises the route day, sleep, habits, open todos and
   assert.match(text, /yatış 23:40, kalkış 06:50, kalite 4/);
   assert.match(text, /\[x\] Dil kontrolü · dil/);
   assert.match(text, /\[ \] Sabah sporu/);
+  // Native daySatisfies: English played and no game before it; tonight's bed 00:30 is past 00:00.
+  assert.match(text, /\[x\] İngilizce B2, bilim/);
+  assert.match(text, /\[ \] Uyku düzeni/);
+  const state = await readState();
+  state.dayRoute.days[today] = { ...state.dayRoute.days[today], funBroke: true, bedAt: '23:50' };
+  await seedState(state);
+  const again = (await call(token, 'orbit_bugun')).text;
+  assert.match(again, /\[ \] İngilizce B2, bilim/);
+  assert.match(again, /\[x\] Uyku düzeni/);
   assert.match(text, /Claude işi · personal-todo-9/);
   assert.ok(!text.includes('Tüm mevcut projelerimi'), 'completed todo is not open');
   assert.match(text, /Not 9 /);
@@ -505,4 +542,104 @@ test('personal defaults are an exact copy of personalLists in app/page.tsx', asy
     const items = new Function(`return ${line.slice(line.indexOf('items: ') + 7, line.lastIndexOf(']') + 1)}`)();
     assert.deepEqual([...PERSONAL_DEFAULTS[list]], items, list);
   }
+});
+
+// ------------------------------------------------------------------------------------------- Kıbleteyn
+
+test('Kıbleteyn seed data is an exact copy of departments, programCategories and programs in app/page.tsx', async () => {
+  const data = await import(loadModuleUrl(new URL('../mcp/tools/kibleteyn-data.ts', import.meta.url)));
+  const page = readFileSync(new URL('../app/page.tsx', import.meta.url), 'utf8');
+  const grab = start => { const i = page.indexOf(start); return page.slice(page.indexOf('[', i), page.indexOf('\n];', i) + 2); };
+  const evaluate = source => new Function(`return ${source.replace(/icon: \w+, /g, '').replace(/progress: \d+, (summary)/g, '$1')}`)();
+  assert.deepEqual(evaluate(grab('const departments = [')).map(({ id, title, summary, tasks }) => ({ id, title, summary, tasks })), JSON.parse(JSON.stringify(data.DEPARTMENTS)));
+  assert.deepEqual(evaluate(grab('const programCategories = [')), JSON.parse(JSON.stringify(data.TOUR_CATEGORIES)));
+  assert.deepEqual(evaluate(grab('const programs: Program[] = [')), JSON.parse(JSON.stringify(data.SEED_TOURS)));
+});
+
+test('Kıbleteyn: listing shows departments and tours with ids', async () => {
+  const { access_token: token } = await connect();
+  await seedState({ customPrograms: [{ id: 'program-1700000000000', title: 'Ocak Umresi', range: '10–15 OCA', status: 'Taslak' }], removedProgramIds: ['p2'], completed: { 'dept-web-0': true } });
+  const overview = (await call(token, 'kibleteyn_listele')).text;
+  assert.match(overview, /Genel Operasyon \(general\): 0\/5/);
+  assert.match(overview, /Web Sitesi \(web\): 1\/21/);
+  assert.match(overview, /1–4 Eylül Programı \(p1\)/);
+  assert.match(overview, /Ocak Umresi \(program-1700000000000\)/);
+  assert.ok(!overview.includes('(p2)'), 'removed tour hidden');
+  const web = (await call(token, 'kibleteyn_listele', { departman: 'web' })).text;
+  assert.match(web, /\[x\] Turasistan ve web sitesini senkron hale getir · dept-web-0/);
+  const vize = (await call(token, 'kibleteyn_listele', { tur: 'Ocak Umresi', kategori: 'Vize' })).text;
+  assert.match(vize, /Nusuk'ta grup oluştur · program-program-1700000000000-0-0/);
+  assert.ok(!vize.includes('Diyanet'), 'category filter');
+  assert.equal((await call(token, 'kibleteyn_listele', { departman: 'web', tur: 'p1' })).isError, true);
+  assert.equal((await call(token, 'kibleteyn_listele', { tur: 'p9' })).isError, true);
+  assert.equal((await call(token, 'kibleteyn_listele', { departman: 'hr' })).isError, true);
+});
+
+test('Kıbleteyn: a department task goes on top and every done mark moves with its task', async () => {
+  const { access_token: token } = await connect();
+  await seedState({ completed: { 'dept-general-0': true, 'dept-general-4': true, 'dept-web-0': true, 'personal-todo-0': true } });
+  const added = await call(token, 'kibleteyn_gorev_ekle', { departman: 'general', baslik: 'Rehber listesini güncelle' });
+  assert.match(added.text, /dept-general-0/);
+  const state = await readState();
+  assert.deepEqual(state.customDepartmentTasks, { general: ['Rehber listesini güncelle'] });
+  assert.deepEqual(state.departmentRemovedTasks, { general: [] });
+  assert.deepEqual(state.completed, { 'dept-general-1': true, 'dept-general-5': true, 'dept-web-0': true, 'personal-todo-0': true });
+  const list = (await call(token, 'kibleteyn_listele', { departman: 'general' })).text.split('\n');
+  assert.match(list[1], /\[ \] Rehber listesini güncelle · dept-general-0/);
+  assert.match(list[2], /\[x\] 14 Aralık/);
+  assert.match(list[6], /\[x\] WhatsApp mesaj taslağı hazırla · dept-general-5/);
+});
+
+test('Kıbleteyn edge: adding a wording that was removed un-hides it, and marks still land on the right tasks', async () => {
+  const { access_token: token } = await connect();
+  // Visible: 14 Aralık(0), Çanta stokla(1), Uygulama(2), WhatsApp(3); "Ravza sistemi yap" is hidden.
+  await seedState({ departmentRemovedTasks: { general: ['Ravza sistemi yap'] }, completed: { 'dept-general-1': true, 'dept-general-3': true } });
+  await call(token, 'kibleteyn_gorev_ekle', { departman: 'general', baslik: 'Ravza sistemi yap' });
+  // Now: Ravza(new, 0), 14 Aralık(1), Ravza(built-in, 2), Çanta stokla(3), Uygulama(4), WhatsApp(5).
+  assert.deepEqual((await readState()).completed, { 'dept-general-3': true, 'dept-general-5': true });
+  const list = (await call(token, 'kibleteyn_listele', { departman: 'general' })).text;
+  assert.match(list, /\[x\] Çanta stokla · dept-general-3/);
+  assert.match(list, /\[x\] WhatsApp mesaj taslağı hazırla · dept-general-5/);
+  assert.match(list, /\[ \] Ravza sistemi yap · dept-general-2/);
+});
+
+test('Kıbleteyn: a tour task goes on top of its category; other categories and tours keep their marks', async () => {
+  const { access_token: token } = await connect();
+  // "Çıktı al" (Diyanet Kartı, built-in index 5) is hidden for p1, so "Kaşe / imza tamamla" is at 5.
+  await seedState({ programRemovedTasks: { p1: ['Çıktı al'] }, completed: { 'program-p1-0-0': true, 'program-p1-1-2': true, 'program-p1-1-5': true, 'program-p2-0-0': true } });
+  assert.equal((await call(token, 'kibleteyn_gorev_ekle', { tur: 'p1', baslik: 'x' })).isError, true, 'category required');
+  assert.equal((await call(token, 'kibleteyn_gorev_ekle', { departman: 'web', tur: 'p1', kategori: 'Vize', baslik: 'x' })).isError, true);
+  assert.equal((await call(token, 'kibleteyn_gorev_ekle', { tur: 'p9', kategori: 'Vize', baslik: 'x' })).isError, true);
+  const added = await call(token, 'kibleteyn_gorev_ekle', { tur: 'p1', kategori: 'Vize', baslik: 'Çıktı al' });
+  assert.match(added.text, /program-p1-0-0/);
+  const state = await readState();
+  assert.deepEqual(state.programExtraTasks, { p1: { Vize: ['Çıktı al'] } });
+  assert.deepEqual(state.programRemovedTasks, { p1: [] });
+  // Vize: +1. Diyanet: "Çıktı al" re-appears at 5, so "Kaşe / imza tamamla" moves to 6. p2 untouched.
+  assert.deepEqual(state.completed, { 'program-p1-0-1': true, 'program-p1-1-2': true, 'program-p1-1-6': true, 'program-p2-0-0': true });
+  const diyanet = (await call(token, 'kibleteyn_listele', { tur: 'p1', kategori: 'Diyanet Kartı' })).text;
+  assert.match(diyanet, /\[x\] Kaşe \/ imza tamamla · program-p1-1-6/);
+});
+
+test('Kıbleteyn: complete by id or title, ambiguous titles return candidates and change nothing', async () => {
+  const { access_token: token } = await connect();
+  await seedState({});
+  const ambiguous = await call(token, 'kibleteyn_gorev_tamamla', { baslik: 'WhatsApp grubu oluştur' });
+  assert.equal(ambiguous.isError, true);
+  assert.match(ambiguous.text, /program-p1-3-0/);
+  assert.equal((await stateRow()).revision, 5);
+  const byTour = await call(token, 'kibleteyn_gorev_tamamla', { baslik: 'WhatsApp grubu oluştur', tur: 'p3' });
+  assert.match(byTour.text, /Tamamlandı: WhatsApp grubu oluştur \(14–18 Aralık Umre \/ WhatsApp\) · program-p3-3-0/);
+  const byTitle = await call(token, 'kibleteyn_gorev_tamamla', { baslik: 'broşür' });
+  assert.match(byTitle.text, /dept-web-18/);
+  await call(token, 'kibleteyn_gorev_tamamla', { id: 'dept-design-0' });
+  let completed = (await readState()).completed;
+  assert.deepEqual(completed, { 'program-p3-3-0': true, 'dept-web-18': true, 'dept-design-0': true });
+  await call(token, 'kibleteyn_gorev_tamamla', { id: 'dept-design-0', tamamlandi: false });
+  completed = (await readState()).completed;
+  assert.equal('dept-design-0' in completed, false);
+  assert.match((await call(token, 'kibleteyn_gorev_tamamla', { id: 'dept-web-18' })).text, /Zaten tamamlanmış/);
+  assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { id: 'dept-design-1' })).isError, true, 'out of range');
+  assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { id: 'personal-todo-0' })).isError, true, 'not a Kıbleteyn id');
+  assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { baslik: 'olmayan görev' })).isError, true);
 });

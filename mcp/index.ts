@@ -24,8 +24,13 @@ export async function handleMcp(request: Request, env: Cloudflare.Env): Promise<
   }
   const path = url.pathname;
   if (WELL_KNOWN.has(path)) {
-    if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: 'GET' } });
-    return path === '/.well-known/oauth-authorization-server' ? authorizationServerMetadata(env) : protectedResourceMetadata(env);
+    // Public documents: browser-based MCP clients (e.g. MCP Inspector) read them cross-origin.
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET', 'Access-Control-Allow-Headers': '*', 'Access-Control-Max-Age': '86400' };
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+    if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: 'GET, OPTIONS' } });
+    const response = path === '/.well-known/oauth-authorization-server' ? authorizationServerMetadata(env) : protectedResourceMetadata(env);
+    for (const [name, value] of Object.entries(cors)) response.headers.set(name, value);
+    return response;
   }
   // Without configured credentials nothing can be signed or checked: closed, like the gate.
   if (!env.ORBIT_AUTH_USERNAME || !validPasswordHash(env.ORBIT_AUTH_PASSWORD_HASH)) return Response.json({ error: 'temporarily_unavailable', error_description: 'Giriş henüz yapılandırılmadı.' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
