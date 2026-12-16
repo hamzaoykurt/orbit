@@ -8,7 +8,7 @@ import { forgetSession, lookupSession, updateCachedSession, type Session } from 
 const DAY = 86_400;
 export const REMEMBER_SECONDS = 90 * DAY;
 const SESSION_SECONDS = DAY;
-const ATTEMPT_WINDOW = 15 * 60;
+export const ATTEMPT_WINDOW = 15 * 60;
 const PUBLIC_FILES = new Set([
   '/favicon.svg',
   '/favicon.png',
@@ -77,9 +77,11 @@ function legAllowed(client: string) {
 export const webLoginEnabled = (env: Cloudflare.Env) => (env as { ORBIT_WEB_LOGIN?: string }).ORBIT_WEB_LOGIN?.trim().toLowerCase() === 'on';
 const WEB_CLOSED = 'Web arayüzü kapalı. Orbit’i uygulamadan kullan.';
 type Next = () => Promise<Response>;
-const seconds = () => Math.floor(Date.now() / 1000);
+export const seconds = () => Math.floor(Date.now() / 1000);
 const digest = async (value: string) => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
-const hash = async (value: string) => Buffer.from(await digest(value)).toString('hex');
+export const hash = async (value: string) => Buffer.from(await digest(value)).toString('hex');
+// Every session row carries this; changing the username or password drops all of them (web, app and MCP).
+export const credentialVersion = (env: Cloudflare.Env) => hash(`${env.ORBIT_AUTH_USERNAME}:${env.ORBIT_AUTH_PASSWORD_HASH}`);
 const cookieName = (request: Request) => new URL(request.url).protocol === 'https:' ? '__Host-orbit_session' : 'orbit_session';
 const cookieValue = (request: Request) => {
   const matches = (request.headers.get('cookie') ?? '').split(';').map(part => part.trim()).filter(part => part.startsWith(`${cookieName(request)}=`));
@@ -138,9 +140,9 @@ function secureResponse(response: Response, setCookie?: string | string[], immut
 function sameOrigin(request: Request) {
   return request.headers.get('origin') === new URL(request.url).origin && request.headers.get('sec-fetch-site') !== 'cross-site';
 }
-async function readBounded(request: Request, contentType: string) {
+export async function readBounded(request: Request, contentType: string, limit = 4096) {
   if (!request.headers.get('content-type')?.startsWith(contentType)) return null;
-  if (Number(request.headers.get('content-length') ?? 0) > 4096) return null;
+  if (Number(request.headers.get('content-length') ?? 0) > limit) return null;
   const reader = request.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -150,13 +152,13 @@ async function readBounded(request: Request, contentType: string) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > 4096) { await reader.cancel(); return null; }
+      if (length > limit) { await reader.cancel(); return null; }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function readForm(request: Request) {
+export async function readForm(request: Request) {
   const text = await readBounded(request, 'application/x-www-form-urlencoded');
   return text === null ? null : new URLSearchParams(text);
 }
@@ -170,14 +172,14 @@ async function readJson(request: Request) {
 }
 // One attempt budget for every way of signing in (web form and app token): 10 per 15 minutes per client.
 // CF-Connecting-IP is assigned by Cloudflare, not forwarded client identity.
-const attemptKey = (request: Request) => hash(`login:${request.headers.get('cf-connecting-ip') ?? 'local'}`);
-async function countAttempt(env: Cloudflare.Env, key: string, now: number) {
+export const attemptKey = (request: Request) => hash(`login:${request.headers.get('cf-connecting-ip') ?? 'local'}`);
+export async function countAttempt(env: Cloudflare.Env, key: string, now: number) {
   return env.DB.prepare(`INSERT INTO orbit_auth_attempts (key, attempts, expires_at) VALUES (?, 1, ?)
     ON CONFLICT(key) DO UPDATE SET attempts = CASE WHEN expires_at <= ? THEN 1 ELSE attempts + 1 END,
     expires_at = CASE WHEN expires_at <= ? THEN excluded.expires_at ELSE expires_at END
     RETURNING attempts, expires_at`).bind(key, now + ATTEMPT_WINDOW, now, now).first<{ attempts: number; expires_at: number }>();
 }
-async function credentialsMatch(env: Cloudflare.Env, username: string, password: string) {
+export async function credentialsMatch(env: Cloudflare.Env, username: string, password: string) {
   // Both checks always run (no short-circuit) and both compare in constant time.
   const passwordMatches = verifyPassword(password, env.ORBIT_AUTH_PASSWORD_HASH);
   const userMatches = timingSafeEqual(await digest(username), await digest(env.ORBIT_AUTH_USERNAME));
@@ -276,7 +278,7 @@ async function authenticate(request: Request, env: Cloudflare.Env, next: Next, t
       const error = 'Giriş henüz yapılandırılmadı. Çalışma alanı güvenlik için kapalı.';
       return secureResponse(url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/token') ? Response.json({ error }, { status: 503 }) : loginPage({ configured: false, status: 503, error }));
     }
-    const version = await hash(`${env.ORBIT_AUTH_USERNAME}:${env.ORBIT_AUTH_PASSWORD_HASH}`);
+    const version = await credentialVersion(env);
     const webOpen = webLoginEnabled(env);
     if (url.pathname === '/auth/login') {
       if (request.method !== 'POST') return secureResponse(new Response(null, { status: 405, headers: { Allow: 'POST' } }));

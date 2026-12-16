@@ -1,11 +1,9 @@
 import { getDatabase } from '../../../db/client';
 import { authenticatedUser, prefetchedStateRow, unauthorized } from '../../../auth/context';
-import { clampHubNotes } from '../../hub/hub-model';
+import { serializeState } from './serialize';
 import { STATE_SELECT_SQL, WORKSPACE_ID, type StateRow } from './query';
 
 export const dynamic = 'force-dynamic';
-
-const MAX_STATE_BYTES = 512 * 1024;
 
 function json(data: unknown, init: ResponseInit = {}) {
   const headers = new Headers(init.headers);
@@ -51,8 +49,8 @@ export async function PUT(request: Request) {
       return json({ error: 'Geçerli bir Orbit durumu gerekli.' }, { status: 400 });
     }
 
-    const stateJson = JSON.stringify(clampHubNotes(body.state));
-    if (new TextEncoder().encode(stateJson).byteLength > MAX_STATE_BYTES) {
+    const stateJson = serializeState(body.state);
+    if (stateJson === null) {
       return json({ error: 'Orbit verisi izin verilen boyutu aşıyor.' }, { status: 413 });
     }
 
