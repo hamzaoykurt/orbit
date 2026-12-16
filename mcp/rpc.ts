@@ -52,6 +52,9 @@ export async function handleRpc(request: Request, db: D1Database, now = new Date
       if (!tool) return fail(id, -32602, `Bilinmeyen araç: ${typeof args.name === 'string' ? args.name : '(yok)'}`);
       const input = args.arguments === undefined ? {} : args.arguments;
       if (!input || typeof input !== 'object' || Array.isArray(input)) return fail(id, -32602, 'arguments bir nesne olmalı.');
+      // Schemas say additionalProperties: false; an unknown field is refused (a typo would otherwise be silently ignored).
+      const unknown = Object.keys(input).filter(key => !(key in tool.inputSchema.properties));
+      if (unknown.length) return reply(id, { content: [{ type: 'text', text: `Bilinmeyen alan: ${unknown.join(', ')}. Geçerli alanlar: ${Object.keys(tool.inputSchema.properties).join(', ') || '(yok)'}.` }], isError: true });
       try {
         const output = await tool.run(input as Json, { db, now });
         return reply(id, { content: [{ type: 'text', text: output }], isError: false });

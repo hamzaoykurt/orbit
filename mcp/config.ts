@@ -23,3 +23,4 @@ export const ACCESS_DOMAIN = 'mcp-access:';
 export const REFRESH_DOMAIN = 'mcp-refresh:';
 export const CODE_DOMAIN = 'mcp-code:';
 export const FAMILY_DOMAIN = 'mcp-family:';
+export const ROTATED_DOMAIN = 'mcp-rotated:';

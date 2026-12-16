@@ -1,6 +1,6 @@
 import { ATTEMPT_WINDOW, attemptKey, countAttempt, credentialVersion, credentialsMatch, hash, readBounded, seconds } from '../auth/gate';
-import { ACCESS_DOMAIN, ACCESS_SECONDS, CODE_DOMAIN, FAMILY_DOMAIN, CODE_SECONDS, REFRESH_DOMAIN, REFRESH_SECONDS, SCOPES, publicOrigin, resourceMetadataUrl, resourceUrl } from './config';
-import { sign, verify } from './sign';
+import { ACCESS_DOMAIN, ACCESS_SECONDS, CODE_DOMAIN, FAMILY_DOMAIN, ROTATED_DOMAIN, CODE_SECONDS, REFRESH_DOMAIN, REFRESH_SECONDS, SCOPES, publicOrigin, resourceMetadataUrl, resourceUrl } from './config';
+import { derive, sign, verify } from './sign';
 import { authorizePage, errorPage } from './authorize-page';
 
 // OAuth 2.1 for the MCP connector: public clients only (no secret), PKCE S256 mandatory,
@@ -18,15 +18,20 @@ const noStore = { 'Cache-Control': 'no-store', Pragma: 'no-cache', 'X-Content-Ty
 const oauthError = (error: string, description: string, status = 400) => Response.json({ error, error_description: description }, { status, headers: noStore });
 const json = (data: unknown, status = 200, headers: HeadersInit = noStore) => Response.json(data, { status, headers });
 
-/** Exact Claude callbacks, or a loopback http address on any port (MCP Inspector, local tools). */
-export function allowedRedirect(value: unknown): value is string {
-  if (typeof value !== 'string' || !value || value.length > MAX_REDIRECT_LENGTH || /[\s\\]/.test(value)) return false;
-  if (CLAUDE_CALLBACKS.has(value)) return true;
+/**
+ * The canonical form of an allowed redirect, or null. Allowed: the exact Claude callbacks, or a
+ * loopback http address on any port whose host is written exactly "localhost" or "127.0.0.1"
+ * (any case; short or numeric forms like 127.1 / 2130706433 are refused). Loopback addresses are
+ * stored and compared in URL-normalised form (LOCALHOST -> localhost, :80 dropped).
+ */
+export function canonicalRedirect(value: unknown): string | null {
+  if (typeof value !== 'string' || !value || value.length > MAX_REDIRECT_LENGTH || /[\s\\#]/.test(value)) return null;
+  if (CLAUDE_CALLBACKS.has(value)) return value;
+  if (!/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:[/?]|$)/i.test(value)) return null;
   try {
     const url = new URL(value);
-    return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
-      && !url.username && !url.password && !url.hash && !value.includes('#');
-  } catch { return false; }
+    return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1') && !url.username && !url.password && !url.hash ? url.href : null;
+  } catch { return null; }
 }
 
 // ---------------------------------------------------------------- metadata
@@ -69,14 +74,15 @@ export async function register(request: Request, env: Cloudflare.Env) {
   if (!body) return oauthError('invalid_client_metadata', 'JSON istemci bilgisi gerekli.');
   const { redirect_uris: redirects, client_name: name, token_endpoint_auth_method: method, grant_types: grants, response_types: responses } = body;
   if (!Array.isArray(redirects) || !redirects.length || redirects.length > MAX_REDIRECTS) return oauthError('invalid_redirect_uri', 'redirect_uris 1-5 adres içermeli.');
-  if (!redirects.every(allowedRedirect)) return oauthError('invalid_redirect_uri', 'Bu yönlendirme adresine izin verilmiyor.');
+  const canonical = redirects.map(canonicalRedirect);
+  if (!canonical.every(Boolean)) return oauthError('invalid_redirect_uri', 'Bu yönlendirme adresine izin verilmiyor.');
   if (method !== undefined && method !== 'none') return oauthError('invalid_client_metadata', 'Yalnızca token_endpoint_auth_method "none" desteklenir.');
   if (grants !== undefined && (!Array.isArray(grants) || !grants.every(g => g === 'authorization_code' || g === 'refresh_token'))) return oauthError('invalid_client_metadata', 'Desteklenmeyen grant_types.');
   if (responses !== undefined && (!Array.isArray(responses) || !responses.every(r => r === 'code'))) return oauthError('invalid_client_metadata', 'Desteklenmeyen response_types.');
   const clientName = typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80) : '';
   const issuedAt = seconds();
   // j: every registration is its own client, even with identical metadata in the same second.
-  const payload: ClientPayload = { t: 'client', r: [...new Set(redirects as string[])], iat: issuedAt, j: Buffer.from(crypto.getRandomValues(new Uint8Array(12))).toString('base64url'), ...(clientName ? { n: clientName } : {}) };
+  const payload: ClientPayload = { t: 'client', r: [...new Set(canonical as string[])], iat: issuedAt, j: Buffer.from(crypto.getRandomValues(new Uint8Array(12))).toString('base64url'), ...(clientName ? { n: clientName } : {}) };
   const clientId = await sign(env, payload);
   return json({
     client_id: clientId, client_id_issued_at: issuedAt, redirect_uris: payload.r, ...(clientName ? { client_name: clientName } : {}),
@@ -93,8 +99,8 @@ async function readAuthorizeRequest(env: Cloudflare.Env, source: URLSearchParams
   const clientId = get('client_id');
   const client = await verify<ClientPayload>(env, clientId, 'client');
   if (!client || !Array.isArray(client.r)) return 'Tanınmayan istemci (client_id).';
-  const redirectUri = source.has('redirect_uri') ? get('redirect_uri') : client.r.length === 1 ? client.r[0] : '';
-  if (!redirectUri || !client.r.includes(redirectUri) || !allowedRedirect(redirectUri)) return 'Yönlendirme adresi bu istemci için kayıtlı değil.';
+  const redirectUri = source.has('redirect_uri') ? canonicalRedirect(get('redirect_uri')) : client.r.length === 1 ? client.r[0] : null;
+  if (!redirectUri || !client.r.includes(redirectUri)) return 'Yönlendirme adresi bu istemci için kayıtlı değil.';
   if (get('response_type') !== 'code') return 'response_type "code" olmalı.';
   if (get('code_challenge_method') !== 'S256') return 'PKCE gerekli: code_challenge_method "S256" olmalı.';
   const challenge = get('code_challenge');
@@ -155,24 +161,44 @@ const FAMILY_TOKEN = /^([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/;
 const refreshHash = (clientHash: string, token: string) => hash(`${REFRESH_DOMAIN}${clientHash}:${token}`);
 const familyHash = (family: string) => hash(`${FAMILY_DOMAIN}${family}`);
 
-async function issueTokens(env: Cloudflare.Env, clientHash: string, scope: string, family = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url')) {
+const ROTATION_GRACE = 10;
+const insertSession = 'INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at)';
+
+type Pair = { access: string; refresh: string };
+/** A new family's first pair: random. */
+const randomPair = (family: string): Pair => ({ access: `${family}.${randomToken()}`, refresh: `${family}.${randomToken()}` });
+/**
+ * The pair that replaces [oldRefresh]: derived from it with the server key, so a parallel refresh
+ * with the same token inside the grace window gets the very same pair without storing any secret.
+ */
+const rotatedPair = async (env: Cloudflare.Env, family: string, oldRefresh: string): Promise<Pair> =>
+  ({ access: `${family}.${await derive(env, `access:${oldRefresh}`)}`, refresh: `${family}.${await derive(env, `refresh:${oldRefresh}`)}` });
+
+/**
+ * Stores [pair] and answers with it. A new family is created; a rotated pair is only written while its
+ * family row still exists (checked inside the same transaction), so a revoked family never comes back.
+ * Inserts are idempotent (same derived pair from a parallel request). null = the family is gone.
+ */
+async function issueTokens(env: Cloudflare.Env, clientHash: string, scope: string, family: string, pair: Pair, newFamily: boolean) {
   const now = seconds();
   const version = await credentialVersion(env);
-  const access = `${family}.${randomToken()}`;
-  const refresh = `${family}.${randomToken()}`;
+  const familyKey = await familyHash(family);
+  const live = 'WHERE EXISTS (SELECT 1 FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?)';
   await env.DB.batch([
     env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE expires_at <= ? OR credential_version != ?').bind(now, version),
     // The family lives as long as its newest refresh token.
-    env.DB.prepare(`INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at) VALUES (?, ?, 1, ?, ?, ?)
-      ON CONFLICT(token_hash) DO UPDATE SET refreshed_at = excluded.refreshed_at, expires_at = excluded.expires_at`)
-      .bind(await familyHash(family), version, now, now, now + REFRESH_SECONDS),
-    env.DB.prepare('INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at) VALUES (?, ?, 0, ?, ?, ?)')
-      .bind(await hash(ACCESS_DOMAIN + access), version, now, now, now + ACCESS_SECONDS),
+    newFamily
+      ? env.DB.prepare(`${insertSession} VALUES (?, ?, 1, ?, ?, ?)`).bind(familyKey, version, now, now, now + REFRESH_SECONDS)
+      : env.DB.prepare('UPDATE orbit_auth_sessions SET refreshed_at = ?, expires_at = ? WHERE token_hash = ? AND credential_version = ? AND expires_at > ?').bind(now, now + REFRESH_SECONDS, familyKey, version, now),
+    env.DB.prepare(`${insertSession} SELECT ?, ?, 0, ?, ?, ? ${live} ON CONFLICT(token_hash) DO NOTHING`)
+      .bind(await hash(ACCESS_DOMAIN + pair.access), version, now, now, now + ACCESS_SECONDS, familyKey, version, now),
     // The refresh hash includes the client: a refresh token only works with the client_id it was issued to.
-    env.DB.prepare('INSERT INTO orbit_auth_sessions (token_hash, credential_version, remembered, created_at, refreshed_at, expires_at) VALUES (?, ?, 1, ?, ?, ?)')
-      .bind(await refreshHash(clientHash, refresh), version, now, now, now + REFRESH_SECONDS),
+    env.DB.prepare(`${insertSession} SELECT ?, ?, 1, ?, ?, ? ${live} ON CONFLICT(token_hash) DO NOTHING`)
+      .bind(await refreshHash(clientHash, pair.refresh), version, now, now, now + REFRESH_SECONDS, familyKey, version, now),
   ]);
-  return json({ access_token: access, token_type: 'Bearer', expires_in: ACCESS_SECONDS, refresh_token: refresh, scope });
+  const alive = await env.DB.prepare('SELECT 1 AS ok FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?').bind(familyKey, version, now).first();
+  if (!alive) return null;
+  return json({ access_token: pair.access, token_type: 'Bearer', expires_in: ACCESS_SECONDS, refresh_token: pair.refresh, scope });
 }
 
 async function verifierMatches(verifier: string, challenge: string) {
@@ -201,14 +227,15 @@ export async function token(request: Request, env: Cloudflare.Env) {
   if (grant === 'authorization_code') {
     const code = await verify<CodePayload>(env, form.get('code'), 'code');
     if (!code || typeof code.exp !== 'number' || code.exp <= now || code.c !== clientHash) return oauthError('invalid_grant', 'Kod geçersiz ya da süresi dolmuş.');
-    if (form.get('redirect_uri') !== code.r) return oauthError('invalid_grant', 'redirect_uri eşleşmiyor.');
+    if (canonicalRedirect(form.get('redirect_uri')) !== code.r) return oauthError('invalid_grant', 'redirect_uri eşleşmiyor.');
     if (!await verifierMatches(form.get('code_verifier') ?? '', code.ch)) return oauthError('invalid_grant', 'PKCE doğrulaması başarısız.');
     // Single use: the first exchange claims the code until it would have expired anyway.
     const claimed = await env.DB.prepare('INSERT INTO orbit_auth_attempts (key, attempts, expires_at) VALUES (?, 1, ?) ON CONFLICT(key) DO NOTHING RETURNING key')
       .bind(CODE_DOMAIN + await hash(form.get('code')!), code.exp).first();
     if (!claimed) return oauthError('invalid_grant', 'Kod daha önce kullanılmış.');
     await env.DB.prepare('DELETE FROM orbit_auth_attempts WHERE expires_at <= ?').bind(now).run();
-    return issueTokens(env, clientHash, code.s);
+    const family = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+    return (await issueTokens(env, clientHash, code.s, family, randomPair(family), true)) ?? oauthError('invalid_grant', 'Kod geçersiz.');
   }
 
   if (grant === 'refresh_token') {
@@ -217,20 +244,27 @@ export async function token(request: Request, env: Cloudflare.Env) {
     if (!family) return oauthError('invalid_grant', 'Yenileme jetonu geçersiz.');
     const scope = form.get('scope');
     if (scope !== null && !scope.split(' ').filter(Boolean).every(s => (SCOPES as readonly string[]).includes(s))) return oauthError('invalid_scope', 'Desteklenmeyen kapsam.');
-    // Rotation: the old refresh token is deleted in the same statement that proves it was valid,
-    // so two parallel refreshes with one token cannot both succeed.
-    const used = await env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ? RETURNING token_hash')
-      .bind(await refreshHash(clientHash, refresh), await credentialVersion(env), now).first();
-    if (!used) {
-      // A rotated-away (or stolen and replayed) refresh token: end the whole family, access tokens included.
+    // Rotation with a grace window. First a marker is written, but only while the presented refresh token
+    // is still valid; it stays for 10 s. Every request that finds the marker gets the same derived pair
+    // (parallel refreshes of one token both succeed). Without it the token was rotated longer ago, never
+    // existed or belongs to another client: a replay, so the whole family ends.
+    const version = await credentialVersion(env);
+    const oldHash = await refreshHash(clientHash, refresh);
+    const marker = ROTATED_DOMAIN + oldHash;
+    await env.DB.prepare(`INSERT INTO orbit_auth_attempts (key, attempts, expires_at) SELECT ?, 1, ?
+      WHERE EXISTS (SELECT 1 FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?) ON CONFLICT(key) DO NOTHING`)
+      .bind(marker, now + ROTATION_GRACE, oldHash, version, now).run();
+    const graced = await env.DB.prepare('SELECT 1 AS ok FROM orbit_auth_attempts WHERE key = ? AND expires_at > ?').bind(marker, now).first();
+    if (!graced) {
       await env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ?').bind(await familyHash(family)).run();
       return oauthError('invalid_grant', 'Yenileme jetonu geçersiz ya da süresi dolmuş.');
     }
-    // A family revoked in the meantime does not come back through a refresh token that was still stored.
-    const live = await env.DB.prepare('SELECT 1 AS ok FROM orbit_auth_sessions WHERE token_hash = ? AND credential_version = ? AND expires_at > ?')
-      .bind(await familyHash(family), await credentialVersion(env), now).first();
-    if (!live) return oauthError('invalid_grant', 'Bu bağlantı iptal edilmiş; yeniden bağlan.');
-    return issueTokens(env, clientHash, scope?.trim() || SCOPES.join(' '), family);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ?').bind(oldHash),
+      env.DB.prepare('DELETE FROM orbit_auth_attempts WHERE expires_at <= ?').bind(now),
+    ]);
+    const issued = await issueTokens(env, clientHash, scope?.trim() || SCOPES.join(' '), family, await rotatedPair(env, family, refresh), false);
+    return issued ?? oauthError('invalid_grant', 'Bu bağlantı iptal edilmiş; yeniden bağlan.');
   }
 
   return oauthError('unsupported_grant_type', 'Desteklenmeyen grant_type.');

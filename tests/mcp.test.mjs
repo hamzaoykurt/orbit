@@ -269,9 +269,27 @@ test('refresh: rotation issues a new pair in the same family and keeps working',
   assert.equal((await rpc((await third.json()).access_token, 'ping')).status, 200);
 });
 
+const expireGrace = () => database.prepare("UPDATE orbit_auth_attempts SET expires_at = 0 WHERE key LIKE 'mcp-rotated:%'").run();
+
+test('refresh grace: parallel or immediate repeats of one refresh token get the same new pair and revoke nothing', async () => {
+  const first = await connect();
+  const [a, b] = await Promise.all([refreshWith(first.clientId, first.refresh_token), refreshWith(first.clientId, first.refresh_token)]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  const [pairA, pairB] = [await a.json(), await b.json()];
+  assert.equal(pairA.refresh_token, pairB.refresh_token);
+  assert.equal(pairA.access_token, pairB.access_token);
+  const again = await (await refreshWith(first.clientId, first.refresh_token)).json();
+  assert.equal(again.refresh_token, pairA.refresh_token, 'still inside the 10 s grace');
+  assert.equal((await rpc(pairA.access_token, 'ping')).status, 200);
+  assert.equal((await rpc(first.access_token, 'ping')).status, 200, 'family alive');
+  assert.equal((await refreshWith(first.clientId, pairA.refresh_token)).status, 200, 'the shared new pair rotates on');
+});
+
 test('refresh reuse: replaying a rotated refresh token revokes the whole family (access + refresh)', async () => {
   const first = await connect();
   const second = await (await refreshWith(first.clientId, first.refresh_token)).json();
+  await expireGrace();
   const replay = await refreshWith(first.clientId, first.refresh_token);
   assert.equal(replay.status, 400);
   assert.equal((await replay.json()).error, 'invalid_grant');
@@ -642,4 +660,46 @@ test('Kıbleteyn: complete by id or title, ambiguous titles return candidates an
   assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { id: 'dept-design-1' })).isError, true, 'out of range');
   assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { id: 'personal-todo-0' })).isError, true, 'not a Kıbleteyn id');
   assert.equal((await call(token, 'kibleteyn_gorev_tamamla', { baslik: 'olmayan görev' })).isError, true);
+});
+
+test('a revoked family is not brought back by a refresh token that was still stored', async () => {
+  const tokens = await connect();
+  const family = tokens.refresh_token.split('.')[0];
+  const familyKey = sha(`mcp-family:${family}`);
+  await database.prepare('DELETE FROM orbit_auth_sessions WHERE token_hash = ?').bind(familyKey).run();
+  const before = (await database.prepare('SELECT COUNT(*) AS n FROM orbit_auth_sessions').first()).n;
+  const refreshed = await refreshWith(tokens.clientId, tokens.refresh_token);
+  assert.equal((await refreshed.json()).error, 'invalid_grant');
+  assert.equal(await database.prepare('SELECT 1 FROM orbit_auth_sessions WHERE token_hash = ?').bind(familyKey).first(), null, 'family stays deleted');
+  assert.equal((await database.prepare('SELECT COUNT(*) AS n FROM orbit_auth_sessions').first()).n, before - 1, 'no new tokens, the used refresh is gone');
+  assert.equal((await rpc(tokens.access_token, 'ping')).status, 401);
+});
+
+test('redirects: loopback host is canonicalised, short and numeric loopback forms are refused', async () => {
+  const { response, body } = await registerClient(['http://LOCALHOST:6274/cb', 'http://127.0.0.1:80/x']);
+  assert.equal(response.status, 201);
+  assert.deepEqual(body.redirect_uris, ['http://localhost:6274/cb', 'http://127.0.0.1/x']);
+  const { verifier, challenge } = pkce();
+  const params = authParams(body.client_id, challenge, { redirect_uri: 'http://LocalHost:6274/cb' });
+  const signed = await signIn(params);
+  assert.equal(signed.status, 302);
+  const location = new URL(signed.headers.get('location'));
+  assert.equal(`${location.origin}${location.pathname}`, 'http://localhost:6274/cb');
+  const exchanged = await exchange(body.client_id, location.searchParams.get('code'), verifier, { redirect_uri: 'http://localhost:6274/cb' });
+  assert.equal(exchanged.status, 200);
+  for (const bad of ['http://127.1/cb', 'http://2130706433/cb', 'http://0x7f.0.0.1/cb', 'http://127.0.0.01/cb', 'http://[::1]/cb', 'http://localhost.:1/cb', 'http://loc%61lhost/cb']) {
+    assert.equal((await registerClient([bad])).body.error, 'invalid_redirect_uri', bad);
+  }
+});
+
+test('tool arguments outside the schema are refused (additionalProperties: false)', async () => {
+  const { access_token: token } = await connect();
+  const list = await (await rpc(token, 'tools/list')).json();
+  for (const tool of list.result.tools) assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+  await seedState({});
+  const typo = await call(token, 'yapilacak_ekle', { baslik: 'x', onemlii: true });
+  assert.equal(typo.isError, true);
+  assert.match(typo.text, /Bilinmeyen alan: onemlii/);
+  assert.equal((await stateRow()).revision, 5, 'nothing written');
+  assert.equal((await call(token, 'orbit_bugun', { x: 1 })).isError, true);
 });

@@ -28,3 +28,8 @@ export async function verify<T extends Record<string, unknown>>(env: Cloudflare.
     return payload && typeof payload === 'object' && !Array.isArray(payload) && (payload as { t?: unknown }).t === type ? payload as T : null;
   } catch { return null; }
 }
+
+/** base64url HMAC of [input] under the signing key (43 chars): deterministic secrets, see rotatedPair. */
+export async function derive(env: Cloudflare.Env, input: string) {
+  return b64(await crypto.subtle.sign('HMAC', await key(env), encoder.encode(`derive:${input}`)));
+}
