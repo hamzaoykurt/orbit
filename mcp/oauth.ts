@@ -123,6 +123,17 @@ const pageFor = (request: AuthorizeRequest, extra: { error?: string; status?: nu
   return authorizePage({ params: request.params, host: target.host, clientName: request.client.n, formTarget: target.origin, ...extra });
 };
 
+// The sign-in form must come from this site's own page. Browsers send `Origin: null` instead of the
+// origin when the page's referrer policy was no-referrer (pages served before this fix, privacy
+// settings); then Sec-Fetch-Site, which a page cannot forge, has to say same-origin.
+export function sameOriginForm(request: Request) {
+  const origin = request.headers.get('origin');
+  const site = request.headers.get('sec-fetch-site');
+  if (site === 'cross-site' || site === 'same-site') return false;
+  if (origin === new URL(request.url).origin) return true;
+  return (origin === null || origin === 'null') && site === 'same-origin';
+}
+
 export async function authorize(request: Request, env: Cloudflare.Env) {
   if (request.method === 'GET' || request.method === 'HEAD') {
     const parsed = await readAuthorizeRequest(env, new URL(request.url).searchParams);
@@ -130,7 +141,7 @@ export async function authorize(request: Request, env: Cloudflare.Env) {
   }
   if (request.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } });
   // A cross-site page must not be able to submit the owner's password form (login CSRF / clickjacking).
-  if (request.headers.get('origin') !== new URL(request.url).origin || request.headers.get('sec-fetch-site') === 'cross-site') return errorPage('Geçersiz istek kaynağı.', 403);
+  if (!sameOriginForm(request)) return errorPage('Geçersiz istek kaynağı.', 403);
   const text = await readBounded(request, 'application/x-www-form-urlencoded', 16384);
   if (text === null) return errorPage('Geçersiz form.');
   const form = new URLSearchParams(text);
