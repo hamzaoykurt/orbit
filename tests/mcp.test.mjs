@@ -180,7 +180,7 @@ test('authorize POST: cross-site submission is refused, wrong password re-shows 
   const { body: client } = await registerClient();
   const { challenge } = pkce();
   const params = authParams(client.client_id, challenge);
-  for (const headers of [{ origin: 'https://evil.example' }, { origin: 'null' }, { origin, 'sec-fetch-site': 'cross-site' }]) {
+  for (const headers of [{ origin: 'https://evil.example' }, { origin: 'null' }, { origin: 'null', 'sec-fetch-site': 'same-site' }, { origin: 'null', 'sec-fetch-site': 'cross-site' }, { origin, 'sec-fetch-site': 'cross-site' }]) {
     const response = await signIn(params, undefined, headers);
     assert.equal(response.status, 403);
     assert.equal(response.headers.get('location'), null);
@@ -194,6 +194,18 @@ test('authorize POST: cross-site submission is refused, wrong password re-shows 
   assert.equal(`${location.origin}${location.pathname}`, CLAUDE);
   assert.equal(location.searchParams.get('state'), 'st-1');
   assert.ok(code && code.length > 40);
+});
+
+test('authorize POST from the real page: Origin null with Sec-Fetch-Site same-origin signs in; the page keeps the origin header', async () => {
+  const { body: client } = await registerClient();
+  const { challenge } = pkce();
+  const params = authParams(client.client_id, challenge);
+  const page = await request(`/oauth/authorize?${new URLSearchParams(params)}`);
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('referrer-policy'), 'same-origin', 'no-referrer makes browsers send Origin: null on the form POST');
+  const response = await signIn(params, undefined, { origin: 'null', 'sec-fetch-site': 'same-origin' });
+  assert.equal(response.status, 302);
+  assert.ok(new URL(response.headers.get('location')).searchParams.get('code'));
 });
 
 test('attempt limit: 10 wrong passwords lock the client address, shared with the app token door', async () => {
