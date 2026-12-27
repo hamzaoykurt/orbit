@@ -39,7 +39,9 @@ export async function POST(request: Request) {
     // Orbit's own id travels in a private extended property so a later list call can match the event exactly.
     const { orbitEventId: rawOrbitId, extendedProperties: _ignored, ...rest } = body;
     const orbitEventId = cleanId(rawOrbitId);
-    const payload = orbitEventId ? { ...rest, extendedProperties: { private: { orbitEventId } } } : rest;
+    // Reminders come from one place (the planner), so Google's copy stays silent.
+    const silent = { ...rest, reminders: { useDefault: false, overrides: [] } };
+    const payload = orbitEventId ? { ...silent, extendedProperties: { private: { orbitEventId } } } : silent;
     const serialized = JSON.stringify(payload);
     if (new TextEncoder().encode(serialized).byteLength > 32 * 1024) return Response.json({ error: 'Etkinlik verisi çok büyük.' }, { status: 413 });
     const response = await googleCalendarFetch(owner, calendarId => calendarPath(calendarId), {

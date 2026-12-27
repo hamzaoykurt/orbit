@@ -408,7 +408,7 @@ test('Google Calendar events: orbitEventId is stored on insert, PATCH edits only
   const send = (method, body) => request('/api/google-calendar/events', { method, headers: { ...bearer(token), ...json }, body: JSON.stringify(body) });
   const lastCall = () => calendarCalls[calendarCalls.length - 1];
   assert.equal((await send('POST', { summary: 'A', orbitEventId: 'orb-1', extendedProperties: { private: { orbitEventId: 'forged' }, shared: { x: '1' } } })).status, 200);
-  assert.deepEqual(JSON.parse(lastCall().body), { summary: 'A', extendedProperties: { private: { orbitEventId: 'orb-1' } } });
+  assert.deepEqual(JSON.parse(lastCall().body), { summary: 'A', reminders: { useDefault: false, overrides: [] }, extendedProperties: { private: { orbitEventId: 'orb-1' } } });
   const patched = await send('PATCH', { eventId: 'ev/1', summary: 'yeni', description: 'd', start: { dateTime: '2026-11-10T10:00:00.000Z' }, end: { date: '2026-11-11' }, orbitEventId: 'orb-1', attendees: [{ email: 'x@y.z' }], status: 'cancelled' });
   assert.equal(patched.status, 200);
   assert.deepEqual(await patched.json(), { id: 'ev-1', summary: 'yeni' });

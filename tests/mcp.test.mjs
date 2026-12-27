@@ -1,9 +1,9 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createHash, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, Response as MfResponse } from 'miniflare';
 import { loadModuleUrl } from './load-module.mjs';
 
 // Remote MCP server + OAuth 2.1 against the REAL gate, the REAL mcp/ module and the REAL /api/state
@@ -14,6 +14,8 @@ const passwordHash = `scrypt:16384:8:5:${salt.toString('hex')}:${scryptSync(pass
 const origin = 'https://os.cosmibit.com';
 const CLAUDE = 'https://claude.ai/api/mcp/auth_callback';
 let mf, database;
+const googleKey = 'google-test-key';
+let google = () => new MfResponse('unexpected', { status: 500 });
 
 before(async () => {
   const bundle = await build({
@@ -28,10 +30,11 @@ before(async () => {
   });
   mf = new Miniflare({
     modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-05-15', compatibilityFlags: ['nodejs_compat'], d1Databases: ['DB'],
-    bindings: { ORBIT_AUTH_USERNAME: 'emir', ORBIT_AUTH_PASSWORD_HASH: passwordHash },
+    bindings: { ORBIT_AUTH_USERNAME: 'emir', ORBIT_AUTH_PASSWORD_HASH: passwordHash, GOOGLE_OAUTH_CLIENT_ID: 'client', GOOGLE_OAUTH_CLIENT_SECRET: 'secret', GOOGLE_TOKEN_ENCRYPTION_KEY: googleKey },
+    outboundService: async request => google(request),
   });
   database = await mf.getD1Database('DB');
-  for (const file of ['0001_orbit_state.sql', '0002_auth.sql']) {
+  for (const file of ['0001_orbit_state.sql', '0002_auth.sql', '0004_google_calendar.sql']) {
     await database.batch(readFileSync(new URL(`../migrations/${file}`, import.meta.url), 'utf8').split(';').map(query => query.trim()).filter(Boolean).map(query => database.prepare(query)));
   }
 });
@@ -372,7 +375,7 @@ test('/mcp: initialize negotiates the version, notifications are 202, tools/list
   assert.equal(await note.text(), '');
   assert.deepEqual((await (await rpc(token, 'ping')).json()).result, {});
   const list = await (await rpc(token, 'tools/list')).json();
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla', 'takvim_listele', 'takvim_ekle', 'takvim_sil', 'orbit_bildirimleri']);
   for (const tool of list.result.tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description.length > 20); }
   assert.equal((await (await rpc(token, 'resources/list')).json()).error.code, -32601);
   assert.equal((await (await rpc(token, 'tools/call', { name: 'nope', arguments: {} })).json()).error.code, -32602);
@@ -714,4 +717,98 @@ test('tool arguments outside the schema are refused (additionalProperties: false
   assert.match(typo.text, /Bilinmeyen alan: onemlii/);
   assert.equal((await stateRow()).revision, 5, 'nothing written');
   assert.equal((await call(token, 'orbit_bugun', { x: 1 })).isError, true);
+});
+
+// ------------------------------------------------------------------------------------------- calendar
+
+async function connectGoogle() {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', createHash('sha256').update(googleKey).digest(), iv);
+  cipher.setAAD(Buffer.from('orbit-google-calendar:emir'));
+  const token = Buffer.concat([cipher.update('refresh'), cipher.final(), cipher.getAuthTag()]);
+  await database.prepare('INSERT OR REPLACE INTO orbit_google_calendar_credentials (owner, refresh_token_ciphertext, refresh_token_iv) VALUES (?, ?, ?)').bind('emir', token.toString('base64url'), iv.toString('base64url')).run();
+}
+function fakeGoogle(items = [], fail = false) {
+  const seen = [];
+  google = async request => {
+    const url = new URL(request.url);
+    if (url.hostname === 'oauth2.googleapis.com') return MfResponse.json({ access_token: 'access' });
+    seen.push({ method: request.method, url, body: request.method === 'POST' ? await request.json() : null });
+    if (fail) return new MfResponse('{}', { status: 500 });
+    if (request.method === 'GET') return MfResponse.json({ items });
+    return request.method === 'DELETE' ? new MfResponse(null, { status: 204 }) : MfResponse.json({ id: 'g-new', htmlLink: 'https://calendar.google.com/x' });
+  };
+  return seen;
+}
+
+test('takvim: works without Google and says so; days, times and bad input', async () => {
+  const { access_token: token } = await connect();
+  await database.prepare('DELETE FROM orbit_google_calendar_credentials').run();
+  await seedState({ notes: ['keep'], settings: { subscriptions: [{ id: 's1', name: 'Müzik', amount: 60, currency: 'TRY', nextDate: '2027-01-08' }, { id: 's2', name: 'Bitmiş', amount: 1, nextDate: '2027-01-05', active: false }, { id: 's3', name: 'Sonra', amount: 1, nextDate: '2027-01-09' }, { id: 's4', nextDate: 'bozuk' }] }, calendarEvents: { '2027-01-03': [{ id: 'e2', title: 'Geç', time: '15:00', duration: '30 dk' }, { id: 'e1', title: 'Erken', time: 'Saat yok', duration: 'Süre yok' }], '2027-01-09': [{ id: 'far', title: 'Uzak' }], '2027-01-04': 'bozuk' } });
+  const list = await call(token, 'takvim_listele', { baslangic: '2027-01-02', gun: 7 });
+  assert.equal(list.isError, false);
+  assert.match(list.text, /2027-01-03 Pazar\n- tüm gün Erken · Orbit · e1\n- 15:00 Geç \(30 dk\) · Orbit · e2/);
+  assert.doesNotMatch(list.text, /Uzak|Bitmiş|Sonra/);
+  assert.match(list.text, /Abonelik ödemeleri:\n- 2027-01-08 Müzik · 60 TRY/);
+  assert.match(list.text, /Google Takvim okunamadı/);
+  const added = await call(token, 'takvim_ekle', { baslik: 'Diş', tarih: '2027-01-03', saat: '09:30' });
+  assert.match(added.text, /Takvime eklendi: Diş · 2027-01-03 Pazar 09:30.*Google Takvim’e kopyalanamadı/);
+  let state = await readState();
+  assert.equal(state.calendarEvents['2027-01-03'].length, 3);
+  assert.deepEqual(state.notes, ['keep']);
+  assert.match((await call(token, 'takvim_ekle', { baslik: ' diş ', tarih: '2027-01-03', saat: '09:30' })).text, /Zaten takvimde/);
+  state = await readState();
+  assert.equal(state.calendarEvents['2027-01-03'].length, 3);
+  for (const bad of [{ baslik: 'x', tarih: '2027-02-30' }, { baslik: 'x', tarih: '2027-01-03', saat: '9:30' }, { baslik: 'x', tarih: '2027-01-03', saat: '24:00' }, { tarih: '2027-01-03' }]) assert.equal((await call(token, 'takvim_ekle', bad)).isError, true, JSON.stringify(bad));
+  assert.equal((await call(token, 'takvim_listele', { baslangic: 'yarın' })).isError, true);
+});
+
+test('takvim: Google events are merged once, the Google copy is silent, delete removes both', async () => {
+  const { access_token: token } = await connect();
+  await connectGoogle();
+  await seedState({ calendarEvents: { '2027-01-03': [{ id: 'e1', title: 'Ortak', time: '10:00', duration: '60 dk', googleEventId: 'g1' }], '2027-02-01': [{ id: 'moved', title: 'Taşındı', time: '10:00', googleEventId: 'g3' }] } });
+  let seen = fakeGoogle([
+    { id: 'g1', summary: 'Ortak', start: { dateTime: '2027-01-03T07:00:00Z' }, end: { dateTime: '2027-01-03T08:00:00Z' } },
+    { id: 'gx', summary: 'Kimlikle', start: { date: '2027-01-03' }, extendedProperties: { private: { orbitEventId: 'e1' } } },
+    { id: 'g3', summary: 'Eski gün', start: { date: '2027-01-04' } },
+    { id: 'g2', summary: 'Google’dan', start: { dateTime: '2027-01-03T21:30:00Z' }, end: { dateTime: '2027-01-03T22:15:00Z' } },
+    { id: 'g4', status: 'cancelled', start: { date: '2027-01-03' } },
+  ]);
+  const list = await call(token, 'takvim_listele', { baslangic: '2027-01-02' });
+  assert.equal(list.text.match(/Ortak/g).length, 1);
+  assert.doesNotMatch(list.text, /Kimlikle|Eski gün|g4|Uyarı/);
+  assert.match(list.text, /2027-01-04 Pazartesi\n- 00:30 Google’dan \(45 dk\) · Google · g2/, 'Istanbul day');
+  assert.equal(seen[0].url.searchParams.get('timeMin'), '2027-01-02T00:00:00+03:00');
+
+  seen = fakeGoogle();
+  assert.match((await call(token, 'takvim_ekle', { baslik: 'Toplantı', tarih: '2027-01-05', saat: '14:00', sure_dk: 30 })).text, /Google Takvim’e de kopyalandı/);
+  const post = seen.find(entry => entry.method === 'POST').body;
+  assert.deepEqual(post.reminders, { useDefault: false, overrides: [] });
+  assert.equal(post.start.dateTime, '2027-01-05T11:00:00.000Z');
+  assert.equal(post.end.dateTime, '2027-01-05T11:30:00.000Z');
+  const [event] = (await readState()).calendarEvents['2027-01-05'];
+  assert.equal(post.extendedProperties.private.orbitEventId, event.id);
+  assert.deepEqual({ ...event, id: 0 }, { id: 0, title: 'Toplantı', tone: 'violet', time: '14:00', duration: '30 dk', description: '', source: 'Orbit', googleEventId: 'g-new', htmlLink: 'https://calendar.google.com/x' });
+
+  seen = fakeGoogle();
+  assert.match((await call(token, 'takvim_sil', { id: event.id })).text, /Takvimden silindi: Toplantı/);
+  assert.equal(seen[0].method, 'DELETE');
+  assert.match(seen[0].url.pathname, /g-new$/);
+  assert.deepEqual((await readState()).calendarEvents['2027-01-05'], []);
+  assert.equal((await call(token, 'takvim_sil', { id: 'yok' })).isError, true);
+
+  fakeGoogle([], true);
+  assert.match((await call(token, 'takvim_listele', { baslangic: '2027-01-02' })).text, /Ortak[\s\S]*Google Takvim okunamadı/);
+  assert.match((await call(token, 'takvim_ekle', { baslik: 'Tek', tarih: '2027-01-06' })).text, /kopyalanamadı/);
+  assert.equal((await readState()).calendarEvents['2027-01-06'][0].time, 'Saat yok');
+});
+
+test('orbit_bildirimleri: reads and switches only settings.notifications', async () => {
+  const { access_token: token } = await connect();
+  await seedState({ settings: { notifications: true, sound: true } });
+  assert.match((await call(token, 'orbit_bildirimleri')).text, /açık/);
+  assert.equal((await stateRow()).revision, 5);
+  assert.match((await call(token, 'orbit_bildirimleri', { acik: false })).text, /kapalı/);
+  assert.deepEqual((await readState()).settings, { notifications: false, sound: true });
+  assert.equal((await call(token, 'orbit_bildirimleri', { acik: 'evet' })).isError, true);
 });
