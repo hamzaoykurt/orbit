@@ -375,7 +375,7 @@ test('/mcp: initialize negotiates the version, notifications are 202, tools/list
   assert.equal(await note.text(), '');
   assert.deepEqual((await (await rpc(token, 'ping')).json()).result, {});
   const list = await (await rpc(token, 'tools/list')).json();
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla', 'takvim_listele', 'takvim_ekle', 'takvim_sil', 'orbit_bildirimleri']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla', 'takvim_listele', 'takvim_ekle', 'takvim_sil', 'orbit_bildirimleri', 'kibleteyn_odemeleri_listele', 'kibleteyn_odeme_isaretle', 'kibleteyn_odeme_ekle']);
   for (const tool of list.result.tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description.length > 20); }
   assert.equal((await (await rpc(token, 'resources/list')).json()).error.code, -32601);
   assert.equal((await (await rpc(token, 'tools/call', { name: 'nope', arguments: {} })).json()).error.code, -32602);
@@ -811,4 +811,25 @@ test('orbit_bildirimleri: reads and switches only settings.notifications', async
   assert.match((await call(token, 'orbit_bildirimleri', { acik: false })).text, /kapalı/);
   assert.deepEqual((await readState()).settings, { notifications: false, sound: true });
   assert.equal((await call(token, 'orbit_bildirimleri', { acik: 'evet' })).isError, true);
+});
+
+test('alınacak ödemeler: list, mark and add keep every other record and key', async () => {
+  const before = [
+    { id: 'rc-1', title: 'eski', amount: 100.5, received: true, createdAt: 1 },
+    { id: 'rc-2', title: 'yemek', amount: 240, received: false, createdAt: 2, extra: 'kept' },
+    { id: 'rc-3', title: 'dosyalar', amount: 255, received: false, createdAt: 3 },
+  ];
+  await seedState({ kibleteynReceivables: before, other: { x: 1 } });
+  const { access_token: token } = await connect();
+  const listed = (await call(token, 'kibleteyn_odemeleri_listele')).text;
+  assert.match(listed, /2 açık, toplam 495 TL/);
+  assert.ok(listed.indexOf('rc-3') < listed.indexOf('rc-2') && listed.indexOf('rc-2') < listed.indexOf('rc-1'));
+  assert.match((await call(token, 'kibleteyn_odeme_isaretle', { id: 'rc-2' })).text, /^Alındı.*açık toplam 255 TL/);
+  assert.match((await call(token, 'kibleteyn_odeme_isaretle', { id: 'rc-2' })).text, /Zaten alındı/);
+  assert.equal((await call(token, 'kibleteyn_odeme_isaretle', { id: 'rc-9' })).isError, true);
+  await call(token, 'kibleteyn_odeme_isaretle', { id: 'rc-2', alindi: false });
+  assert.match((await call(token, 'kibleteyn_odemeleri_listele')).text, /2 açık/);
+  for (const bad of [{ tutar: 0, ne_icin: 'x' }, { tutar: '90', ne_icin: 'x' }, { tutar: 90 }]) assert.equal((await call(token, 'kibleteyn_odeme_ekle', bad)).isError, true, JSON.stringify(bad));
+  assert.match((await call(token, 'kibleteyn_odeme_ekle', { tutar: 90.456, ne_icin: 'kargo' })).text, /90,46 TL · kargo · rc-/);
+  assert.match((await call(token, 'kibleteyn_odemeleri_listele')).text, /3 açık, toplam 585,46 TL/);
 });
