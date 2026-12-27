@@ -375,7 +375,7 @@ test('/mcp: initialize negotiates the version, notifications are 202, tools/list
   assert.equal(await note.text(), '');
   assert.deepEqual((await (await rpc(token, 'ping')).json()).result, {});
   const list = await (await rpc(token, 'tools/list')).json();
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla', 'takvim_listele', 'takvim_ekle', 'takvim_sil', 'orbit_bildirimleri', 'kibleteyn_odemeleri_listele', 'kibleteyn_odeme_isaretle', 'kibleteyn_odeme_ekle']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['orbit_bugun', 'yapilacaklari_listele', 'yapilacak_ekle', 'yapilacak_tamamla', 'not_ekle', 'notlari_ara', 'aliskanlik_isaretle', 'kibleteyn_listele', 'kibleteyn_gorev_ekle', 'kibleteyn_gorev_tamamla', 'kibleteyn_gorev_duzenle', 'kibleteyn_gorev_sil', 'takvim_listele', 'takvim_ekle', 'takvim_sil', 'orbit_bildirimleri', 'kibleteyn_odemeleri_listele', 'kibleteyn_odeme_isaretle', 'kibleteyn_odeme_ekle', 'proje_listele', 'proje_gorev_ekle', 'proje_gorev_tamamla', 'proje_gorev_duzenle', 'proje_gorev_sil', 'orbit_veri_bolumleri', 'orbit_veri_oku', 'orbit_veri_yaz', 'orbit_veri_sil', 'orbit_fitness_ozeti']);
   for (const tool of list.result.tools) { assert.equal(tool.inputSchema.type, 'object'); assert.ok(tool.description.length > 20); }
   assert.equal((await (await rpc(token, 'resources/list')).json()).error.code, -32601);
   assert.equal((await (await rpc(token, 'tools/call', { name: 'nope', arguments: {} })).json()).error.code, -32602);
@@ -832,4 +832,49 @@ test('alınacak ödemeler: list, mark and add keep every other record and key', 
   for (const bad of [{ tutar: 0, ne_icin: 'x' }, { tutar: '90', ne_icin: 'x' }, { tutar: 90 }]) assert.equal((await call(token, 'kibleteyn_odeme_ekle', bad)).isError, true, JSON.stringify(bad));
   assert.match((await call(token, 'kibleteyn_odeme_ekle', { tutar: 90.456, ne_icin: 'kargo' })).text, /90,46 TL · kargo · rc-/);
   assert.match((await call(token, 'kibleteyn_odemeleri_listele')).text, /3 açık, toplam 585,46 TL/);
+});
+
+test('project seed is an exact copy of projectSeed in app/page.tsx', () => {
+  const grab = (file, marker) => { const source = readFileSync(new URL(file, import.meta.url), 'utf8').replace(/\r/g, ''); const from = source.indexOf('[\n', source.indexOf(marker)); return source.slice(from, source.indexOf('\n];', from)); };
+  assert.equal(grab('../mcp/tools/projeler.ts', 'export const PROJECT_SEED'), grab('../app/page.tsx', 'const projectSeed'));
+});
+
+test('generic data tools: read, add, edit, delete without wiping sections', async () => {
+  await seedState({ notes: [{ id: 'note-a', title: 'Eski', body: 'uzun içerik', kind: 'quick' }], mobileNav: ['home', 'notes'], custom: { keep: 1 } });
+  const { access_token: token } = await connect();
+  const write = (yol, islem, deger) => call(token, 'orbit_veri_yaz', { yol, islem, deger_json: JSON.stringify(deger) });
+  assert.match((await call(token, 'orbit_veri_bolumleri')).text, /hubLinks/);
+  assert.match((await call(token, 'orbit_veri_oku', { yol: ['notes', 'note-a'] })).text, /uzun içerik/);
+  assert.ok(!(await write(['hubLinks'], 'ekle', { url: 'https://github.com/a/b', title: 'Depo' })).isError);
+  assert.ok(!(await write(['notes', 'note-a'], 'birlestir', { title: 'Yeni' })).isError);
+  assert.ok(!(await write(['dayRoute', 'days', '2026-01-02', 'prayers'], 'ekle', 'fajr')).isError);
+  for (const [yol, islem, deger] of [[['notes'], 'ayarla', []], [['notes', 'note-a'], 'ayarla', {}], [['custom'], 'ayarla', 5], [['removedProgramIds'], 'ekle', 'p1'], [['customPersonal', 'todo'], 'ekle', 'x'], [['__proto__', 'x'], 'ayarla', 1]]) {
+    assert.ok((await write(yol, islem, deger)).isError, yol.join('/'));
+  }
+  assert.ok((await call(token, 'orbit_veri_sil', { yol: ['notes'] })).isError);
+  let state = await readState();
+  assert.equal(state.notes[0].title, 'Yeni');
+  assert.equal(state.notes[0].body, 'uzun içerik');
+  assert.equal(state.hubLinks[0].platform, 'github');
+  assert.deepEqual(state.dayRoute.days['2026-01-02'].prayers, ['fajr']);
+  assert.ok(!(await call(token, 'orbit_veri_sil', { yol: ['notes', 'note-a'] })).isError);
+  assert.ok(!(await call(token, 'orbit_veri_sil', { yol: ['tours', 'p1'] })).isError);
+  assert.ok(!(await call(token, 'orbit_fitness_ozeti')).isError);
+  state = await readState();
+  assert.deepEqual(state.notes, []);
+  assert.deepEqual(state.removedProgramIds, ['p1']);
+  assert.deepEqual(state.custom, { keep: 1 });
+});
+
+test('task edit and delete keep done marks on the right task', async () => {
+  await seedState({ completed: { 'dept-general-1': true, 'project-pos-1': true } });
+  const { access_token: token } = await connect();
+  assert.ok(!(await call(token, 'kibleteyn_gorev_duzenle', { id: 'dept-general-1', baslik: 'Yeni ad' })).isError);
+  assert.ok(!(await call(token, 'kibleteyn_gorev_sil', { id: 'dept-general-0' })).isError);
+  assert.match((await call(token, 'kibleteyn_listele', { departman: 'general' })).text, /\[x\] Yeni ad · dept-general-0/);
+  assert.ok(!(await call(token, 'proje_gorev_ekle', { proje: 'pos', baslik: 'Ek iş' })).isError);
+  assert.match((await call(token, 'proje_listele', { proje: 'pos' })).text, /\[x\] Home etkileşimleri · project-pos-2/);
+  assert.ok(!(await call(token, 'proje_gorev_duzenle', { id: 'project-pos-0', baslik: 'Ek iş 2' })).isError);
+  assert.ok(!(await call(token, 'proje_gorev_sil', { id: 'project-pos-0' })).isError);
+  assert.match((await call(token, 'proje_listele', { proje: 'pos' })).text, /\[x\] Home etkileşimleri · project-pos-1/);
 });

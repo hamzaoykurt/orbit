@@ -7,8 +7,8 @@ import { ToolError, type Json } from './tools/types';
 export const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const LATEST = SUPPORTED_VERSIONS[0];
 const MAX_BODY = 256 * 1024;
-const SERVER_INFO = { name: 'orbit', title: 'Orbit', version: '1.0.0' };
-const INSTRUCTIONS = 'Orbit, kullanıcının kişisel işletim sistemi: yapılacaklar/alınacaklar/gezilecekler listeleri, notlar, Gün Rotası ve Temeller alışkanlıkları. Güne bakmak için orbit_bugun, takvim için takvim_listele ile başla. Yazan araçlar uygulamalarla aynı veriyi değiştirir; kullanıcı açıkça istemedikçe kayıt ekleme.';
+const SERVER_INFO = { name: 'orbit', title: 'Orbit', version: '1.1.0' };
+const INSTRUCTIONS = 'Orbit, kullanıcının kişisel işletim sistemi: yapılacaklar/alınacaklar/gezilecekler listeleri, notlar, Gün Rotası ve Temeller alışkanlıkları. Hub, projeler, turlar, program ve diğer tüm bölümler: orbit_veri_bolumleri, orbit_veri_oku, orbit_veri_yaz. Silme araçlarını kullanıcıya sormadan çağırma. Güne bakmak için orbit_bugun, takvim için takvim_listele ile başla. Yazan araçlar uygulamalarla aynı veriyi değiştirir; kullanıcı açıkça istemedikçe kayıt ekleme.';
 
 type Id = string | number | null;
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };

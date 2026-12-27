@@ -120,6 +120,38 @@ function addTourTask(draft: Json, tourId: string, cat: number, title: string) {
   return `${categoryPrefix(tourId, cat)}0`;
 }
 
+// The visible list after a removal is a subsequence of the old one: keep each surviving mark with its task.
+function compactCompleted(completed: Json, prefix: string, before: string[], after: string[]): Json {
+  const moved = new Map<number, number>();
+  let k = 0;
+  before.forEach((source, j) => { if (k < after.length && after[k] === source) moved.set(j, k++); });
+  const out: Json = {};
+  for (const [key, value] of Object.entries(completed)) {
+    const n = key.startsWith(prefix) ? Number(key.slice(prefix.length)) : Number.NaN;
+    if (!Number.isInteger(n) || n < 0) { out[key] = value; continue; }
+    const next = n < before.length ? moved.get(n) : n - (before.length - after.length);
+    if (next !== undefined) out[`${prefix}${next}`] = value;
+  }
+  return out;
+}
+
+/** Where a task id lives: its department, or its tour and category. */
+function locate(state: Json, id: string): { task: OpTask; depId?: string; tourId?: string; cat?: number } {
+  for (const depId of DEPARTMENT_IDS) {
+    const task = departmentTasks(state, depId).find(entry => entry.id === id);
+    if (task) return { task, depId };
+  }
+  for (const tour of tours(state)) {
+    for (let cat = 0; cat < TOUR_CATEGORIES.length; cat++) {
+      const task = categoryTasks(state, tour, cat).find(entry => entry.id === id);
+      if (task) return { task, tourId: tour.id, cat };
+    }
+  }
+  throw new ToolError(`${id} bulunamadı. kibleteyn_listele ile güncel id’lere bak.`);
+}
+
+const without = (value: unknown, key: string) => Object.fromEntries(Object.entries(record(value)).filter(([name]) => name !== key));
+
 // ---------------------------------------------------------------- tools
 
 const line = (task: OpTask, withContext = false) => `- ${task.done ? '[x]' : '[ ]'} ${task.title}${withContext ? ` (${task.context})` : ''} · ${task.id}`;
@@ -244,6 +276,58 @@ export const kibleteynTools: ToolDef[] = [
         const completed = recordIn(draft, 'completed');
         if (target) completed[task.id] = true; else delete completed[task.id];
         return { text: `${target ? 'Tamamlandı' : 'Yeniden açıldı'}: ${task.title} (${task.context}) · ${task.id}` };
+      });
+    },
+  },
+  {
+    name: 'kibleteyn_gorev_duzenle',
+    title: 'Kıbleteyn: görevi düzenle',
+    description: 'Kıbleteyn görevinin başlığını değiştirir (departman ya da tur görevi). id: kibleteyn_listele çıktısındaki görev id’si.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' }, baslik: { type: 'string', maxLength: MAX_TITLE } }, required: ['id', 'baslik'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async run(args, { db }) {
+      const id = text(args, 'id', { required: true, max: 120, label: 'id' })!;
+      const title = text(args, 'baslik', { required: true, max: MAX_TITLE, label: 'baslik' })!;
+      return mutateState(db, draft => {
+        const found = locate(draft, id);
+        if (found.task.title === title) return { text: `Zaten bu başlıkta: ${title} · ${id}`, write: false };
+        if (found.depId) recordIn(recordIn(draft, 'departmentTaskEdits'), found.depId)[found.task.source] = title;
+        else recordIn(recordIn(draft, 'programTaskEdits'), found.tourId!)[`${CATEGORY_NAMES[found.cat!]}\n${found.task.source}`] = title;
+        return { text: `Güncellendi: ${found.task.title} → ${title} · ${id}` };
+      });
+    },
+  },
+  {
+    name: 'kibleteyn_gorev_sil',
+    title: 'Kıbleteyn: görevi sil',
+    description: 'Kıbleteyn görevini siler (kullanıcıya sormadan çağırma). Aynı yazılı görevler birlikte silinir (uygulamadaki gibi). Sonraki görevlerin id’leri kayar.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    async run(args, { db }) {
+      const id = text(args, 'id', { required: true, max: 120, label: 'id' })!;
+      return mutateState(db, draft => {
+        const { task, depId, tourId } = locate(draft, id);
+        if (depId) {
+          const before = departmentSources(draft, depId);
+          const customs = recordIn(draft, 'customDepartmentTasks');
+          customs[depId] = strings(customs[depId]).filter(entry => entry !== task.source);
+          const removed = recordIn(draft, 'departmentRemovedTasks');
+          removed[depId] = [...new Set([...strings(removed[depId]), task.source])];
+          const edits = recordIn(draft, 'departmentTaskEdits');
+          edits[depId] = without(edits[depId], task.source);
+          draft.completed = compactCompleted(record(draft.completed), `dept-${depId}-`, before, departmentSources(draft, depId));
+        } else {
+          // The removed list is per tour, so every category is compacted.
+          const before = TOUR_CATEGORIES.map((_, cat) => categorySources(draft, tourId!, cat));
+          const mine = recordIn(recordIn(draft, 'programExtraTasks'), tourId!);
+          for (const name of Object.keys(mine)) mine[name] = strings(mine[name]).filter(entry => entry !== task.source);
+          const removed = recordIn(draft, 'programRemovedTasks');
+          removed[tourId!] = [...new Set([...strings(removed[tourId!]), task.source])];
+          let completed = record(draft.completed);
+          TOUR_CATEGORIES.forEach((_, cat) => { completed = compactCompleted(completed, categoryPrefix(tourId!, cat), before[cat], categorySources(draft, tourId!, cat)); });
+          draft.completed = completed;
+        }
+        return { text: `Silindi: ${task.title} (${task.context})` };
       });
     },
   },
